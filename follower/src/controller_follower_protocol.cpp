@@ -46,7 +46,6 @@ uint16_t compute_frame_crc(const protocol_frame_t *frame)
 int frame_build(protocol_frame_t *frame,
                 uint8_t type,
                 uint16_t sequence,
-                uint32_t timestamp_ms,
                 const void *payload,
                 uint16_t payload_length)
 {
@@ -57,7 +56,6 @@ int frame_build(protocol_frame_t *frame,
     frame->start_byte     = PROTO_START_BYTE;
     frame->type           = type;
     frame->sequence       = sequence;
-    frame->timestamp_ms   = timestamp_ms;
     frame->payload_length = payload_length;
     if (payload_length && payload) {
         memcpy(frame->payload, payload, payload_length);

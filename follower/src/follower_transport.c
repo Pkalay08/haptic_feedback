@@ -26,7 +26,6 @@ bool follower_transport_send(uint8_t type,
 
     protocol_frame_t frame;
     if (!frame_build(&frame, type, sequence,
-                     (uint32_t)k_uptime_get(),
                      payload, payload_length)) {
         return false;
     }

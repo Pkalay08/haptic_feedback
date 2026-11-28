@@ -3,60 +3,23 @@
 #include <zephyr/drivers/uart.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/sys/util.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gap.h>
 #include <bluetooth/services/nus.h>
 #include <stdio.h>
+#include <string.h>
 #include "i2c_devices.h"
 #include "math.h"
 #include "controller_follower_protocol.h"
 #include "follower_transport.h"
+#include "lx16a_servo.h"
+#include "feather_nus.h"
 
-LOG_MODULE_REGISTER(main, LOG_LEVEL_INF);
-
-/* ---------------  Prototype declarations ------- */
-static void lx16a_send_packet(uint8_t id, uint8_t len, uint8_t cmd, uint8_t ahb, uint8_t alb, uint16_t time);
-
-/* ---------------- Hardware UART ---------------- */
 #define UART_DEVICE_NODE DT_CHOSEN(zephyr_console)
-static const struct device *uart_dev = DEVICE_DT_GET(DT_ALIAS(servo_uart));
 
-#define UART_BUF_SIZE 256
-static uint8_t uart_rx_buf[UART_BUF_SIZE];
-
-static void uart_cb(const struct device *dev, struct uart_event *evt, void *user_data);
-#define NUM_SERVOS    5
-
-/* ---------------- UART callback ---------------- */
-static void uart_cb(const struct device *dev, struct uart_event *evt, void *user_data)
-{
-    switch (evt->type) {
-    case UART_RX_RDY:
-        if(bt_is_ready()){
-            LOG_INF("UART RX %d bytes", evt->data.rx.len);
-            bt_nus_send(NULL, &evt->data.rx.buf[evt->data.rx.offset], evt->data.rx.len);
-        }
-        break;
-
-    case UART_RX_BUF_REQUEST:
-        uart_rx_buf_rsp(dev, uart_rx_buf, sizeof(uart_rx_buf));
-        break;
-
-    case UART_RX_BUF_RELEASED:
-        break;
-
-    case UART_TX_DONE:
-        break;
-
-    case UART_TX_ABORTED:
-        LOG_WRN("UART TX aborted");
-        break;
-
-    default:
-        break;
-    }
-}
+LOG_MODULE_REGISTER(main, LOG_LEVEL_INF); 
 
 /* ---------------- QT1070 CHANGE PIN ---------------- */
 static const struct gpio_dt_spec qt_change = GPIO_DT_SPEC_GET(DT_ALIAS(qt1070_change), gpios);
@@ -68,148 +31,19 @@ static void qt_change_handler(const struct device *port,
 {
     uint8_t detection = 0;
     qt1070_read_status(&detection, NULL);
-    LOG_INF("Touch interrupt: 0x%02X", detection);
-}
-
-/* ---------------- BLE NUS callbacks ---------------- */
-static void nus_receive_cb(struct bt_conn *conn,
-                            const uint8_t *data,
-                            uint16_t len)
-{
-    ARG_UNUSED(conn);
-    if (len < offsetof(protocol_frame_t, payload)) {
-        printk("NUS RX: short frame (%u)\n", len);
-        return;
-    }
-
-    protocol_frame_t frame;
-    memset(&frame, 0, sizeof(frame));
-
-    /* Copy the header */
-    memcpy(&frame, data, offsetof(protocol_frame_t, payload));
-
-    if (frame.start_byte != PROTO_START_BYTE) {
-        printk("NUS RX: bad start byte 0x%02X\n", frame.start_byte);
-        return;
-    }
-    if (frame.payload_length > PROTO_MAX_PAYLOAD_SIZE) {
-        printk("NUS RX: payload too long (%u)\n", frame.payload_length);
-        return;
-    }
-
-    size_t expected = frame_total_size(&frame);
-    if (len < expected) {
-        printk("NUS RX: truncated frame (got %u, need %u)\n",
-               len, (unsigned)expected);
-        return;
-    }
-
-    /* Copy payload and CRC */
-    memcpy(frame.payload, data + offsetof(protocol_frame_t, payload),
-           frame.payload_length);
-    memcpy(&frame.crc,
-           data + offsetof(protocol_frame_t, payload) + frame.payload_length,
-           sizeof(frame.crc));
-
-    if (!frame_verify_crc(&frame)) {
-        printk("NUS RX: CRC mismatch\n");
-        return;
-    }
-
-    if (frame.type != MSG_COMMAND_SERVO) {
-        printk("NUS RX: unexpected type 0x%02X\n", frame.type);
-        return;
-    }
-    if (frame.payload_length < sizeof(servo_command_payload_t)) {
-        printk("NUS RX: short servo payload\n");
-        return;
-    }
-
-    for (int i = 0; i < NUM_SERVOS; i++){
-        printk("Sending 0x%02x", frame.payload[i]);
-        lx16a_send_packet(i+1, 7, 1, frame.payload[i*2], frame.payload[(i*2)+1], 1000);
-    }
-}
-
-
-
-static struct bt_nus_cb nus_cbs = {
-    .received = nus_receive_cb,
-};
-
-/* ---------------- Connection callbacks ---------------- */
-static void connected(struct bt_conn *conn, uint8_t err)
-{
-    if (err) {
-        LOG_ERR("Connection failed (err %u)", err);
-        return;
-    }
-    LOG_INF("BLE connected");
-}
-
-static void disconnected(struct bt_conn *conn, uint8_t reason)
-{
-    LOG_INF("BLE disconnected (reason %u)", reason);
-}
-
-BT_CONN_CB_DEFINE(conn_callbacks) = {
-    .connected    = connected,
-    .disconnected = disconnected,
-};
-
-/* ---------------- Advertising data ---------------- */
-static const struct bt_data ad[] = {
-    BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
-    BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME,
-            sizeof(CONFIG_BT_DEVICE_NAME) - 1),
-};
-
-static const struct bt_data sd[] = {
-    /* Uses the raw-byte UUID macro */
-    BT_DATA_BYTES(BT_DATA_UUID128_ALL, BT_UUID_NUS_VAL),
-};
-
-/* Explicit adv parameters */
-static const struct bt_le_adv_param adv_param =
-    BT_LE_ADV_PARAM_INIT(BT_LE_ADV_OPT_CONN,
-                         BT_GAP_ADV_FAST_INT_MIN_2,
-                         BT_GAP_ADV_FAST_INT_MAX_2,
-                         NULL);
-
-/* ---------------- BT ready callback ---------------- */
-static void bt_ready(int err)
-{
-    if (err) {
-        LOG_ERR("Bluetooth init failed (err %d)", err);
-        return;
-    }
-    LOG_INF("Bluetooth initialized");
-
-    err = bt_nus_init(&nus_cbs);
-    if (err) {
-        LOG_ERR("NUS init failed (err %d)", err);
-        return;
-    }
-
-    err = bt_le_adv_start(&adv_param, ad, ARRAY_SIZE(ad),
-                          sd, ARRAY_SIZE(sd));
-    if (err) {
-        LOG_ERR("Advertising failed to start (err %d)", err);
-        return;
-    }
-    LOG_INF("Advertising started as \"%s\"", CONFIG_BT_DEVICE_NAME);
+    printk("Touch interrupt: 0x%02X\n", detection);
 }
 
 static void sensor_thread(void *a, void *b, void *c)
 {
-    LOG_INF("Sensor Thread started");
+    printk("Sensor Thread started\n");
     uint8_t detection = 0;
     uint16_t angle = 0;
 
     k_sleep(K_MSEC(200));
     for (;;) {
         if (qt1070_read_status(&detection, NULL) == 0 && detection) {
-            LOG_INF("Touch: 0x%02X", detection);
+            printk("Touch: 0x%02X\n", detection);
         }
         if (as5600_read_angle(AS5600_I2C_ADDR, &angle) == 0) {
             /* use angle */
@@ -221,72 +55,43 @@ static void sensor_thread(void *a, void *b, void *c)
 K_THREAD_STACK_DEFINE(sensor_stack, 4096);
 static struct k_thread sensor_thread_data;
 
-/* ----------- SERVO PACKET FUNCTION ------------- */
-static void lx16a_send_packet(uint8_t id, uint8_t len, uint8_t cmd, uint8_t ahb, uint8_t alb, uint16_t time) {
-    // Packet format: 0x55 0x55 [ID] [LEN=7] CMD [PARAM_1] ... [PARAM_N]  [CHECKSUM]
-    uint8_t servo_packet[10];
+/* main.c */
+static void handle_frame(const protocol_frame_t *frame)
+{
+    switch (frame->type) {
+    case MSG_COMMAND_SERVO: {
+        if (frame->payload_length < sizeof(servo_command_payload_t)) {
+            printk("short servo payload (%u)", frame->payload_length);
+            return;
+        }
+        servo_command_payload_t cmd;
+        memcpy(&cmd, frame->payload, sizeof(cmd));
 
-    servo_packet[0] = 0x55;
-    servo_packet[1] = 0x55;
-    servo_packet[2] = id;
-    servo_packet[3] = len;
-    servo_packet[4] = cmd;
-    servo_packet[5] = alb;
-    servo_packet[6] = ahb;
-    servo_packet[7] = time & 0xFF;
-    servo_packet[8] = (time >> 8) & 0xFF;
-    servo_packet[9] = 0x00;
+        printk("seq=%u n=%u pos=%u,%u,%u,%u,%u dur=%u\n",
+                frame->sequence, cmd.num_servos,
+                cmd.positions[0], cmd.positions[1], cmd.positions[2],
+                cmd.positions[3], cmd.positions[4], cmd.duration_ms);
 
-    // Calculate checksum (summation of bytes 2-8)
-    uint8_t checksum = 0;
-    for (int i = 2; i < 9; i++) {
-        checksum += servo_packet[i];
-    }
-    servo_packet[9] = ~checksum; 
-
-    printk("packet contents: %02X %02X %02X %02X %02X %02X %02X %02X %02X %02X\n", servo_packet[0], servo_packet[1],
-                          servo_packet[2], servo_packet[3], servo_packet[4], servo_packet[5], servo_packet[6], servo_packet[7], servo_packet[8],
-                        servo_packet[9]);
-    
-    /* Send over UART */
-    for (int i = 0; i < 10; i++) {
-        uart_poll_out(uart_dev, servo_packet[i]);
+        lx16a_submit(&cmd);          /* -> servo thread -> UART */
+        break;
     }
 
-    /* Inter-packet delay */
-    k_msleep(5);
+    case MSG_FEEDBACK_HAPTIC:
+    case MSG_FEEDBACK_STATE:
+        /* Feedback only goes follower -> controller; it should never arrive here */
+        printk("unexpected type 0x%02X on follower", frame->type);
+        break;
 
-    return;
-
+    default:
+        printk("unknown type 0x%02X (seq=%u)", frame->type, frame->sequence);
+        break;
+    }
 }
-
-/**
-  * @brief Home LX-16A servos upon startup 
-  * @param channel Channel number (0-4 for servos 1-5)
-  * @return 12-bit angle value (0-4095)
-  */
-void lx16a_home(void) {
-  // home servos when loop starts
-    printk("Homing servos...\n");
-    lx16a_send_packet(254, 7, 1, 0x00, 0x00, 1000);
-    k_msleep(1000);
-
-    lx16a_send_packet(254, 7, 1, 0x00, 0x64, 1000);
-    k_msleep(1000);
-
-    lx16a_send_packet(254, 7, 1, 0x00, 0x00, 2000);
-    k_msleep(1000);
-
-    return;
-  
-}
-
-
 
 /* ---------------- main() ---------------- */
 int main(void)
 {
-    printk("PRINTK: main() reached\n");
+    printk("printk: main() reached\n");
 
     int err;
 
@@ -315,30 +120,32 @@ int main(void)
     printk("STEP 4: as5600_init\n");
     err = as5600_init(AS5600_I2C_ADDR);
     if (err) {
-        LOG_WRN("AS5600 not found (%d)", err);
+        printk("AS5600 not found (%d)", err);
     }
     printk("STEP 4 done: err=%d\n", err);
 
     printk("STEP 5: uart_callback_set\n");
-    uart_callback_set(DEVICE_DT_GET(DT_ALIAS(servo_uart)), uart_cb, NULL);
+    err = lx16a_init();
+    if (err){
+        printk("UART and servos not initialized: err=%d\n", err);
+    }
 
     printk("STEP 6: uart_rx_enable\n");
     uart_irq_rx_enable(DEVICE_DT_GET(DT_ALIAS(servo_uart)));
 
     printk("STEP 7: bt_enable\n");
     /* 4. Bring up Bluetooth */
-    err = bt_enable(bt_ready);
+    err = transport_init(handle_frame);
     if (err) {
         LOG_ERR("bt_enable failed (err %d)", err);
         return -1;
     }
-    printk("STEP 7 done: err=%d\n", err);
 
-    LOG_INF("Ready. UART<->BLE bridge running.");
+    printk("Ready. UART<->BLE bridge running.\n");
 
     printk("STEP 8: home servos\n");
     lx16a_home();
-    k_sleep(K_MSEC(20));
+    k_sleep(K_MSEC(5));
 
     printk("STEP 9: create sensor thread\n");
 

@@ -13,8 +13,8 @@ extern "C" {
 #define PROTO_START_BYTE        0xAA
 #define PROTO_CRC_INITIAL       0xFFFF
 #define PROTO_CRC_POLYNOMIAL    0x1021
-#define PROTO_MAX_PAYLOAD_SIZE  128
-#define PROTO_MAX_SERVOS        12
+#define PROTO_MAX_PAYLOAD_SIZE  20
+#define PROTO_MAX_SERVOS        5
 
 /* ── Message types ──────────────────────────────────────────────────────── */
 
@@ -43,18 +43,16 @@ typedef struct {
 } haptic_feedback_payload_t;
 
 typedef struct {
-    float    battery_voltage;
-    float    temperature_celsius;
-    uint16_t error_code;
-    float    current_positions[PROTO_MAX_SERVOS];
-    float    velocities[PROTO_MAX_SERVOS];
+    float     battery_voltage;
+    float     temperature_celsius;
+    uint16_t  error_code;
+    uint16_t  current_positions[PROTO_MAX_SERVOS];
 } follower_state_payload_t;
 
 typedef struct {
     uint8_t  start_byte;
     uint8_t  type;
     uint16_t sequence;
-    uint32_t timestamp_ms;
     uint16_t payload_length;
     uint8_t  payload[PROTO_MAX_PAYLOAD_SIZE];
     uint16_t crc;
@@ -88,7 +86,6 @@ size_t frame_total_size(const protocol_frame_t *frame);
 int frame_build(protocol_frame_t *frame,
                 uint8_t type,
                 uint16_t sequence,
-                uint32_t timestamp_ms,
                 const void *payload,
                 uint16_t payload_length);
 
