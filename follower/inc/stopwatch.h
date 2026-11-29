@@ -2,15 +2,19 @@
 #define STOPWATCH_H
 
 /*
- * stopwatch: lap timer for embedded C.
+ * stopwatch: lap timer for embedded and desktop C/C++.
+ *
+ * Platforms (auto-detected in stopwatch.c, no setup needed):
+ *   Zephyr          k_uptime_ticks()            + printk
+ *   Windows         QueryPerformanceCounter()   + printf
+ *   Linux / macOS   clock_gettime(MONOTONIC)    + printf
+ *   Anything else   define SW_NOW_US() and SW_PRINT yourself (see stopwatch.c)
  *
  *   SW_DEFINE(sw, "ble");          // or: stopwatch_t sw; sw_init(&sw, "ble");
  *
  *   sw_lap(&sw, "frame start");    // first lap() on a stopped watch starts it
  *   ...
  *   sw_lap(&sw, "parsed");         // prints time since previous lap, records it
- *   ...
- *   sw_lap(&sw, "uart_tx");
  *   sw_summary(&sw);               // every stored lap + min/avg/max
  *
  *   sw_start(&sw); ...; sw_stop(&sw, "crc");   // time one section
@@ -19,40 +23,19 @@
  *  - Labels are stored as POINTERS: pass string literals (or strings that outlive the watch).
  *  - One instance is not thread-safe. Use one per thread, or lock around it.
  *  - Lap times exclude the time spent printing the previous lap. Totals include it.
- *  - Resolution is the time source's: on Zephyr/nRF52 the default tick is 32.768 kHz (~31 us).
+ *  - Resolution is the platform clock's: ~31 us on Zephyr/nRF52, sub-microsecond on PCs.
+ *  - Printing functions (sw_lap, sw_stop with a label, sw_summary) use stack and time:
+ *    avoid them in ISRs and tight callbacks; use sw_lap_quiet() there.
  */
 
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-/* ── Configuration (override with -D in CMake, or #define before including) ── */
+/* ── Configuration ──────────────────────────────────────────────────────────
+ * Override with -D (CMake: target_compile_definitions) so every file agrees. */
 #ifndef SW_MAX_LAPS
 #define SW_MAX_LAPS 32          /* laps kept per stopwatch; oldest is overwritten */
-#endif
-
-/* SW_NOW_US(): monotonic time in microseconds (uint64_t).
- * SW_PRINT:    printf-style output function.
- * Defaults are for Zephyr; define both yourself on other platforms,
- * e.g. Arduino:  -DSW_NOW_US()=((uint64_t)micros())  -DSW_PRINT=printf_wrapper */
-/* Optional: -DSW_PLATFORM_HEADER='"my_platform.h"' to declare your own SW_NOW_US/SW_PRINT functions */
-#ifdef SW_PLATFORM_HEADER
-  #include SW_PLATFORM_HEADER
-#endif
-
-#if !defined(SW_NOW_US) || !defined(SW_PRINT)
-  #if defined(__ZEPHYR__)
-    #include <zephyr/kernel.h>
-    #include <zephyr/sys/printk.h>
-    #ifndef SW_NOW_US
-      #define SW_NOW_US()  ((uint64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks()))
-    #endif
-    #ifndef SW_PRINT
-      #define SW_PRINT     printk
-    #endif
-  #else
-    #error "stopwatch: define SW_NOW_US() and SW_PRINT for this platform"
-  #endif
 #endif
 
 #ifdef __cplusplus
@@ -65,7 +48,7 @@ typedef struct {
 } sw_lap_t;
 
 typedef struct {
-    const char *name;
+    const char *name;           /* MUST stay the first member: SW_DEFINE relies on it */
     uint64_t    start_us;       /* when the current running segment began */
     uint64_t    accum_us;       /* running time from earlier segments (start/stop pairs) */
     uint64_t    last_lap_at;    /* elapsed time at the previous lap */
@@ -76,8 +59,13 @@ typedef struct {
     uint32_t    lap_no;         /* laps recorded since reset (for numbering) */
 } stopwatch_t;
 
-/* Static instance, already initialised and stopped. */
-#define SW_DEFINE(var, name_str)  stopwatch_t var = { .name = (name_str) }
+/* Instance with static storage, ready to use (stopped, zeroed).
+ * Every field listed positionally: compiles warning-free as C and C++ (any standard, MSVC too).
+ *   SW_DEFINE(sw, "x");          file-scope, shareable via `extern stopwatch_t sw;`
+ *   static SW_DEFINE(sw, "x");   private to one file
+ * Inside a function, use `static SW_DEFINE(...)` or sw_init() on your own variable. */
+#define SW_DEFINE(var, name_str) \
+    stopwatch_t var = { (name_str), 0, 0, 0, false, { { 0, NULL } }, 0, 0, 0 }
 
 void        sw_init(stopwatch_t *sw, const char *name);
 void        sw_reset(stopwatch_t *sw);                      /* zero everything, keep name */
@@ -92,6 +80,8 @@ uint32_t    sw_lap_quiet(stopwatch_t *sw, const char *label); /* record only, no
 size_t          sw_lap_count(const stopwatch_t *sw);              /* laps currently stored */
 const sw_lap_t *sw_lap_get(const stopwatch_t *sw, size_t i);      /* 0 = oldest stored; NULL if out of range */
 void            sw_summary(const stopwatch_t *sw);                /* print all stored laps + min/avg/max */
+
+uint64_t        sw_now_us(void);                                  /* the clock the stopwatch uses */
 
 #ifdef __cplusplus
 }

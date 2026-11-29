@@ -1,7 +1,88 @@
+/*
+ * stopwatch.c: platform layer + implementation.
+ *
+ * The platform code lives here, not in the header, so files that include
+ * stopwatch.h never pull in <windows.h>, <time.h> or Zephyr headers.
+ *
+ * To use your own clock/print on any platform, compile THIS file with:
+ *   -DSW_NOW_US()=my_micros()  -DSW_PRINT=my_printf
+ * or point to a header that declares and defines them:
+ *   -DSW_PLATFORM_HEADER='"my_platform.h"'
+ * SW_NOW_US() must return monotonic microseconds as uint64_t.
+ */
+
+/* clock_gettime() needs this before ANY system header in strict -std=c99/c11/c17 builds. */
+#if !defined(_WIN32) && !defined(__ZEPHYR__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#ifdef SW_PLATFORM_HEADER
+#include SW_PLATFORM_HEADER
+#endif
+
 #include <string.h>
 #include "stopwatch.h"
 
+/* ── Platform: clock ───────────────────────────────────────────────────── */
+#if !defined(SW_NOW_US)
+
+  #if defined(__ZEPHYR__)
+    #include <zephyr/kernel.h>
+    #define SW_NOW_US()  ((uint64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks()))
+
+  #elif defined(_WIN32)
+    #ifndef WIN32_LEAN_AND_MEAN
+      #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+    static uint64_t sw_now_us_impl(void)
+    {
+        static LARGE_INTEGER freq;              /* ticks per second, read once */
+        LARGE_INTEGER c;
+        if (freq.QuadPart == 0) {
+            QueryPerformanceFrequency(&freq);
+        }
+        QueryPerformanceCounter(&c);
+        /* Split to avoid 64-bit overflow on long uptimes */
+        uint64_t f = (uint64_t)freq.QuadPart;
+        uint64_t t = (uint64_t)c.QuadPart;
+        return (t / f) * 1000000ULL + ((t % f) * 1000000ULL) / f;
+    }
+    #define SW_NOW_US()  sw_now_us_impl()
+
+  #elif defined(__unix__) || defined(__APPLE__)
+    #include <time.h>
+    static uint64_t sw_now_us_impl(void)
+    {
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL;
+    }
+    #define SW_NOW_US()  sw_now_us_impl()
+
+  #else
+    #error "stopwatch: unknown platform; define SW_NOW_US() (uint64_t microseconds)"
+  #endif
+
+#endif /* SW_NOW_US */
+
+/* ── Platform: print ───────────────────────────────────────────────────── */
+#if !defined(SW_PRINT)
+  #if defined(__ZEPHYR__)
+    #include <zephyr/sys/printk.h>
+    #define SW_PRINT  printk
+  #else
+    #include <stdio.h>
+    #define SW_PRINT  printf
+  #endif
+#endif
+
 /* ── Helpers ────────────────────────────────────────────────────────────── */
+uint64_t sw_now_us(void)
+{
+    return SW_NOW_US();
+}
+
 static const char *sw_name(const stopwatch_t *sw)
 {
     return sw->name ? sw->name : "sw";
