@@ -9,8 +9,10 @@
 #include <bluetooth/services/nus.h>
 #include <string.h>
 #include "feather_nus.h"
+#include "stopwatch.h"
 
 LOG_MODULE_REGISTER(transport, LOG_LEVEL_INF);
+SW_DEFINE(nus_sw, "NUS watch");
 
 /* ── Connection state ───────────────────────────────────────────────────── */
 static struct bt_conn   *current_conn;      /* holds a reference while connected */
@@ -106,6 +108,11 @@ static size_t  nus_rx_len;
 
 static void drop_front(size_t n)
 {
+    if (n >= nus_rx_len) {          /* drop everything */
+        nus_rx_len = 0;
+        return;
+    }
+
     memmove(nus_rx_buf, nus_rx_buf + n, nus_rx_len - n);
     nus_rx_len -= n;
 }
@@ -113,7 +120,8 @@ static void drop_front(size_t n)
 static nus_frame_cb_t frame_cb;
 
 static void nus_receive_cb(struct bt_conn *conn, const uint8_t *data, uint16_t len)
-{
+{   
+    sw_lap(&nus_sw, "start of the nus receive cb");
     if (nus_rx_len + len > sizeof(nus_rx_buf)) {
         printk("RX overflow, dropping buffer\n");
         nus_rx_len = 0;
@@ -156,14 +164,8 @@ static void nus_receive_cb(struct bt_conn *conn, const uint8_t *data, uint16_t l
             continue;
         }
 
-        uint8_t *pkt = (uint8_t *)&frame;
-        printk("Reconstructed Frame: [ ");
-        for (uint8_t i =0; i < sizeof(protocol_frame_t); i++){
-            printk("%02X", pkt[i]);
-        }
-        printk(" ]\n");
-
         drop_front(total);
+        sw_stop(&nus_sw, "time taken by nus cb");
 
         if(frame_cb){
             frame_cb(&frame);
@@ -191,12 +193,13 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
     atomic_set(&connected, 1);
     printk("BLE connected\n");
 
-    /* Request 7.5-15 ms interval; the central decides. */
     static const struct bt_le_conn_param fast = BT_LE_CONN_PARAM_INIT(6, 12, 0, 400);
+
     int e = bt_conn_le_param_update(conn, &fast);
     if (e) {
-        printk("conn param update request failed (%d)\n", e);
+        printk("conn param update request failed (%d)", e);
     }
+
 }
 
 static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
@@ -217,17 +220,9 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
      * does not on your version, restart it here via a work item. */
 }
 
-static void le_param_updated_cb(struct bt_conn *conn, uint16_t interval,
-                                uint16_t latency, uint16_t timeout)
-{
-    printk("conn interval %u.%02u ms, latency %u\n",
-            (interval * 125) / 100, (interval * 125) % 100, latency);
-}
-
 BT_CONN_CB_DEFINE(conn_callbacks) = {
     .connected        = connected_cb,
     .disconnected     = disconnected_cb,
-    .le_param_updated = le_param_updated_cb,
 };
 
 /* ── Advertising ────────────────────────────────────────────────────────── */

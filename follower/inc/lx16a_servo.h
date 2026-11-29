@@ -9,6 +9,8 @@
 extern "C" {
 #endif
 
+void lx16a_link_up(void);
+void lx16a_link_down(void);
 
 /* UART callback */
 int  lx16a_init(void);

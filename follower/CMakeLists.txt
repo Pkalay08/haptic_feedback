@@ -9,6 +9,7 @@ target_sources(app PRIVATE
     src/controller_follower_protocol.cpp
     src/lx16a_servo.c
     src/feather_nus.c
+    src/stopwatch.c
 )
 
 include_directories(

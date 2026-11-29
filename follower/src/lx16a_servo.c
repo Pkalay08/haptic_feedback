@@ -9,17 +9,20 @@
 #include <zephyr/sys/util.h>
 #include "lx16a_servo.h"
 #include "feather_nus.h"
+#include "stopwatch.h"
 
 LOG_MODULE_REGISTER(lx16a, LOG_LEVEL_INF);
+SW_DEFINE(lx16a_sw, "Servo SW");
 
 /* ── Constants (private to this module) ─────────────────────────────────── */
 #define LX_CMD_MOVE_TIME_WRITE      1       /* move immediately */
 #define LX_CMD_MOVE_TIME_WAIT_WRITE 7       /* load target, wait for START */
 #define LX_CMD_MOVE_START           11      /* all loaded servos move together */
+#define LX_CMD_MOVE_STOP            12
 #define LX_BROADCAST_ID             0xFE
 #define NUM_SERVOS                  MIN(PROTO_MAX_SERVOS, 5)
 #define LX_FRAME_MAX                5
-#define SERVO_RX_BUF_SIZE           32
+#define SERVO_RX_BUF_SIZE           64
 #define SERVO_RX_IDLE_US            1000
 
 /* ── Module state: static here = one shared copy, private to this file ─── */
@@ -61,8 +64,9 @@ static size_t lx16a_packet_build(uint8_t *out, uint8_t id, uint8_t cmd,
 static int servo_tx(size_t n)
 {
     int err = uart_tx(uart_dev, servo_tx_buf, n, SYS_FOREVER_US);
+    sw_lap(&lx16a_sw, "time to transmit bytes");
     if (err) {
-        LOG_WRN("uart_tx failed (%d)", err);
+        printk("uart_tx failed (%d)", err);
         k_sem_give(&servo_tx_done);
     }
     return err;
@@ -74,6 +78,27 @@ static int servo_rx_start(void)
     return uart_rx_enable(uart_dev, servo_rx_buf[0], SERVO_RX_BUF_SIZE, SERVO_RX_IDLE_US);
 }
 
+static K_SEM_DEFINE(link_sem, 0, 1);
+static atomic_t link_up;
+
+void lx16a_link_up(void)
+{
+    atomic_set(&link_up, 1);
+    k_sem_give(&link_sem);
+}
+
+void lx16a_link_down(void)
+{
+    atomic_set(&link_up, 0);
+    k_msgq_purge(&servo_msgq);          /* discard stale targets */
+}
+
+static void send_stop(void)
+{
+    k_sem_take(&servo_tx_done, K_FOREVER);
+    servo_tx(lx16a_packet_build(servo_tx_buf, LX_BROADCAST_ID, LX_CMD_MOVE_STOP, NULL, 0));
+}
+
 /* ── UART callback (owned by this module) ───────────────────────────────── */
 static void uart_cb(const struct device *dev, struct uart_event *evt, void *user_data)
 {
@@ -83,20 +108,12 @@ static void uart_cb(const struct device *dev, struct uart_event *evt, void *user
         k_sem_give(&servo_tx_done);
         break;
     case UART_TX_ABORTED:
-        LOG_WRN("UART TX aborted");
+        printk("UART TX aborted");
         k_sem_give(&servo_tx_done);
         break;
 
     /* RX side */
     case UART_RX_RDY:
-        const uint8_t *p = &evt->data.rx.buf[evt->data.rx.offset];
-        size_t n = evt->data.rx.len;
-
-        printk("servo rx (%u): ", n);
-        for (size_t i = 0; i < n; i++) {
-            printk("%02X ", p[i]);
-        }
-        printk("\n");
         break;
     case UART_RX_BUF_REQUEST:
         servo_rx_idx ^= 1;
@@ -105,7 +122,7 @@ static void uart_cb(const struct device *dev, struct uart_event *evt, void *user
     case UART_RX_BUF_RELEASED:
         break;
     case UART_RX_STOPPED:
-        LOG_WRN("UART RX stopped (reason %d)", evt->data.rx_stop.reason);
+        printk("UART RX stopped (reason %d)", evt->data.rx_stop.reason);
         break;
     case UART_RX_DISABLED:
         servo_rx_start();   /* restart after an error */
@@ -118,11 +135,25 @@ static void uart_cb(const struct device *dev, struct uart_event *evt, void *user
 /* ── Servo thread ───────────────────────────────────────────────────────── */
 static void servo_thread(void *a, void *b, void *c)
 {
+    sw_lap(&lx16a_sw, "start of servo thread");
     servo_command_payload_t cmd;
+    bool was_up = false;
 
     for (;;) {
-        k_msgq_get(&servo_msgq, &cmd, K_FOREVER);
+        if (!atomic_get(&link_up)) {
+            if (was_up) {
+                send_stop();            /* link just dropped: hold position */
+                was_up = false;
+            }
+            k_sem_take(&link_sem, K_FOREVER);
+            continue;
+        }
+        was_up = true;
 
+        if (k_msgq_get(&servo_msgq, &cmd, K_MSEC(100)) != 0) {
+            continue;
+        }
+        
         uint8_t  n   = MIN(cmd.num_servos, NUM_SERVOS);
         uint16_t dur = cmd.duration_ms;
 
@@ -134,21 +165,17 @@ static void servo_thread(void *a, void *b, void *c)
             uint8_t p[4] = { pos & 0xFF, (pos >> 8) & 0xFF, dur & 0xFF, (dur >> 8) & 0xFF };
             off += lx16a_packet_build(&servo_tx_buf[off], i + 1,
                                       LX_CMD_MOVE_TIME_WAIT_WRITE, p, sizeof(p));
+            sw_lap(&lx16a_sw, "time for 1 pkt");
         }
         off += lx16a_packet_build(&servo_tx_buf[off], LX_BROADCAST_ID,
                                   LX_CMD_MOVE_START, NULL, 0);
-
-        printk("Total pkt: [ ");
-        for (uint8_t i =0; i < off; i++){
-            printk("%02X", servo_tx_buf[i]);
-        }
-        printk(" ]\n");
+        sw_lap(&lx16a_sw, "time for total pkt");
 
         servo_tx(off);
     }
 }
 
-K_THREAD_DEFINE(servo_tid, 1024, servo_thread, NULL, NULL, NULL, 4, 0, 0);
+K_THREAD_DEFINE(servo_tid, 2048, servo_thread, NULL, NULL, NULL, 4, 0, 0);
 
 /* ── Public API ─────────────────────────────────────────────────────────── */
 int lx16a_init(void)
@@ -184,7 +211,7 @@ void lx16a_home(void)
     }
 }
 
-void lx16a_submit(const servo_command_payload_t *cmd)
+void    lx16a_submit(const servo_command_payload_t *cmd)
 {
     if (k_msgq_put(&servo_msgq, cmd, K_NO_WAIT) != 0) {
         k_msgq_purge(&servo_msgq);

@@ -16,10 +16,12 @@
 #include "follower_transport.h"
 #include "lx16a_servo.h"
 #include "feather_nus.h"
+#include "stopwatch.h"
 
 #define UART_DEVICE_NODE DT_CHOSEN(zephyr_console)
 
 LOG_MODULE_REGISTER(main, LOG_LEVEL_INF); 
+SW_DEFINE(main_sw, "Main function sw");
 
 /* ---------------- QT1070 CHANGE PIN ---------------- */
 static const struct gpio_dt_spec qt_change = GPIO_DT_SPEC_GET(DT_ALIAS(qt1070_change), gpios);
@@ -60,6 +62,8 @@ static void handle_frame(const protocol_frame_t *frame)
 {
     switch (frame->type) {
     case MSG_COMMAND_SERVO: {
+
+        sw_start(&main_sw);
         if (frame->payload_length < sizeof(servo_command_payload_t)) {
             printk("short servo payload (%u)", frame->payload_length);
             return;
@@ -73,6 +77,7 @@ static void handle_frame(const protocol_frame_t *frame)
                 cmd.positions[3], cmd.positions[4], cmd.duration_ms);
 
         lx16a_submit(&cmd);          /* -> servo thread -> UART */
+        sw_lap(&main_sw, "time queue frame");
         break;
     }
 
@@ -87,6 +92,22 @@ static void handle_frame(const protocol_frame_t *frame)
         break;
     }
 }
+static void app_connected(struct bt_conn *conn, uint8_t err)
+{
+    if (!err) {
+        lx16a_link_up();
+    }
+}
+
+static void app_disconnected(struct bt_conn *conn, uint8_t reason)
+{
+    lx16a_link_down();
+}
+
+BT_CONN_CB_DEFINE(app_conn_cbs) = {
+    .connected    = app_connected,
+    .disconnected = app_disconnected,
+};
 
 /* ---------------- main() ---------------- */
 int main(void)
